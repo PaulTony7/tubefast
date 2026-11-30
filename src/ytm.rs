@@ -2,7 +2,7 @@ use crate::{auth, romanize};
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, Read};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -19,6 +19,7 @@ const CLIENTS_BYTES: u64 = 16 * 1024;
 const CLIENTS_RETRY: Duration = Duration::from_secs(10 * 60);
 const WATCH_API: &str = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false";
 const WEB_VERSION: &str = "2.20260707.00.00";
+const WEB_CLIENT_ID: &str = "1";
 const MWEB_VERSION: &str = "2.20260708.05.00";
 const MWEB_CLIENT_ID: &str = "2";
 const MWEB_UA: &str = "Mozilla/5.0 (iPad; CPU OS 16_7_10 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1,gzip(gfe)";
@@ -53,7 +54,7 @@ const REJECTION_RECHECK_DELAY: Duration = Duration::from_secs(2);
 const REJECTION_CONFIRM_AFTER: Duration = Duration::from_secs(30);
 const REJECTION_STALE_AFTER: Duration = Duration::from_secs(600);
 const SESSION_REJECTED: &str = "Your saved sign-in has probably expired. Sign in again, preferably with browser login.";
-const UNUSED_KEYS: [&str; 14] = [
+const UNUSED_KEYS: [&str; 13] = [
     "counterpart",
     "menu",
     "thumbnailOverlay",
@@ -66,7 +67,6 @@ const UNUSED_KEYS: [&str; 14] = [
     "frameworkUpdates",
     "serviceTrackingParams",
     "buttons",
-    "badges",
     "playerOverlays",
 ];
 
@@ -265,6 +265,7 @@ pub struct Client {
     first_unauthorized: Mutex<Option<Instant>>,
     clients: Mutex<Clients>,
     clients_checked: Mutex<Option<Instant>>,
+    ai_disclosures: Mutex<HashMap<String, bool>>,
 }
 
 impl Client {
@@ -283,6 +284,7 @@ impl Client {
             first_unauthorized: Mutex::default(),
             clients: Mutex::new(Clients::parse(BUNDLED_CLIENTS).expect("the bundled clients.json should be complete")),
             clients_checked: Mutex::new(None),
+            ai_disclosures: Mutex::new(HashMap::new()),
         }
     }
 
@@ -436,6 +438,29 @@ impl Client {
             .into_string()
             .map_err(|e| e.to_string())?;
         Ok(single_song_cover(&watch_page))
+    }
+
+    pub fn ai_disclosure(&self, video_id: &str) -> Result<bool, String> {
+        if let Some(disclosed) = self.ai_disclosures.lock().unwrap().get(video_id).copied() {
+            return Ok(disclosed);
+        }
+        let body = json!({
+            "context": { "client": { "clientName": "WEB", "clientVersion": WEB_VERSION, "hl": LANGUAGE } },
+            "videoId": video_id,
+            "contentCheckOk": true,
+            "racyCheckOk": true,
+        });
+        let response = send(
+            self.agent
+                .post(WATCH_API)
+                .set("User-Agent", WEB_UA)
+                .set("X-YouTube-Client-Name", WEB_CLIENT_ID)
+                .set("X-YouTube-Client-Version", WEB_VERSION),
+            body,
+        )?;
+        let disclosed = has_ai_disclosure(&response);
+        self.ai_disclosures.lock().unwrap().insert(video_id.to_owned(), disclosed);
+        Ok(disclosed)
     }
 
     pub fn library(&self) -> Result<LibraryParts, String> {
@@ -976,6 +1001,36 @@ fn single_song_cover(watch_page: &str) -> String {
         (false, _) => String::new(),
         (true, true) => image.to_owned(),
         (true, false) => format!("{image}{COVER_SIZE}"),
+    }
+}
+
+fn has_ai_disclosure(node: &Value) -> bool {
+    match node {
+        Value::Array(list) => list.iter().any(has_ai_disclosure),
+        Value::Object(map) => map.iter().any(|(key, value)| {
+            if key == "howThisWasMadeSectionViewModel" {
+                return contains_ai_disclosure(value);
+            }
+            if key == "metadataBadgeRenderer" || key == "badgeViewModel" || key == "thumbnailBadgeViewModel" {
+                return contains_ai_disclosure(value);
+            }
+            has_ai_disclosure(value)
+        }),
+        _ => false,
+    }
+}
+
+fn contains_ai_disclosure(node: &Value) -> bool {
+    match node {
+        Value::String(text) => {
+            let normalized = text.to_ascii_lowercase();
+            normalized == "made with ai"
+                || normalized.starts_with("ai: content was made with ai")
+                || normalized.contains("sounds or visuals were altered or fully generated")
+        }
+        Value::Array(list) => list.iter().any(contains_ai_disclosure),
+        Value::Object(map) => map.values().any(contains_ai_disclosure),
+        _ => false,
     }
 }
 
@@ -1529,6 +1584,33 @@ fn thumb(node: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_youtube_ai_disclosures_without_matching_titles_or_descriptions() {
+        let badge = json!({
+            "videoPrimaryInfoRenderer": {
+                "badges": [{
+                    "metadataBadgeRenderer": {
+                        "accessibilityData": { "label": "AI: Content was made with AI" },
+                    },
+                }],
+            },
+            "title": { "simpleText": "THIS SONG IS AI GENERATED" },
+        });
+        let section = json!({
+            "howThisWasMadeSectionViewModel": {
+                "bodyHeader": { "content": "Made with AI" },
+                "bodyText": { "content": "Sounds or visuals were altered or fully generated. Learn more" },
+            },
+        });
+        assert!(has_ai_disclosure(&badge));
+        assert!(has_ai_disclosure(&section));
+        assert!(!has_ai_disclosure(&json!({
+            "title": { "simpleText": "THIS SONG IS AI GENERATED" },
+            "description": { "simpleText": "Created with an AI music tool" },
+            "badges": [{ "metadataBadgeRenderer": { "label": "4K" } }],
+        })));
+    }
 
     #[test]
     fn original_audio_wins_over_first_listed_and_default_dubs() {

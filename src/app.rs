@@ -77,6 +77,8 @@ pub enum Repeat {
 #[serde(default)]
 pub struct Saved {
     pub volume: f32,
+    pub skip_ai: bool,
+    pub skip_ai_excluded_artists: Vec<String>,
     pub liked: Vec<Item>,
     pub signed_out_liked: Option<Vec<Item>>,
     pub recent: Vec<Item>,
@@ -186,6 +188,8 @@ impl Default for Saved {
     fn default() -> Self {
         Self {
             volume: 0.8,
+            skip_ai: false,
+            skip_ai_excluded_artists: Vec::new(),
             liked: Vec::new(),
             signed_out_liked: None,
             recent: Vec::new(),
@@ -258,6 +262,7 @@ pub enum Action {
     Forward,
     Reload,
     ShowAll(usize),
+    CheckAi(Vec<String>),
     Play(Vec<Item>, usize),
     Jump(usize),
     PlayNext(Item),
@@ -342,6 +347,10 @@ pub enum Action {
     VolumeBy(f32),
     GlobalHotkeys(bool),
     HideOnClose(bool),
+    SkipAi(bool),
+    AiArtistTyped(String),
+    AddAiArtist(String),
+    RemoveAiArtist(String),
     UiScale(f32),
     ScaleStep(i8),
     Record(Option<Command>),
@@ -422,6 +431,8 @@ pub struct App {
     pub library: Vec<Item>,
     pub accounts: Vec<Account>,
     pub player: Status,
+    pub current_ai_labeled: bool,
+    pub ai_disclosures: HashMap<String, bool>,
     pub art: Art,
     pub history: Vec<Route>,
     pub at: usize,
@@ -434,6 +445,7 @@ pub struct App {
     pub translation: Option<(String, String, Translation)>,
     pub translation_key: String,
     pub translation_draft: String,
+    pub ai_artist_draft: String,
     translations: HashMap<(String, String), Vec<Option<String>>>,
     pub title_bar: ui::TitleBar,
     pub saved: Saved,
@@ -552,6 +564,8 @@ impl App {
             library: Vec::new(),
             accounts: Vec::new(),
             player: status,
+            current_ai_labeled: false,
+            ai_disclosures: HashMap::new(),
             history: vec![Route::Home],
             at: 0,
             pages: HashMap::new(),
@@ -562,6 +576,7 @@ impl App {
             lyrics: None,
             translation: None,
             translation_draft: translation_key.clone(),
+            ai_artist_draft: String::new(),
             translation_key,
             translations: HashMap::new(),
             title_bar: ui::TitleBar::new(cc),
@@ -900,6 +915,10 @@ impl App {
         self.saved.queue.get(self.saved.current?)
     }
 
+    pub fn now_playing_ai_labeled(&self) -> bool {
+        self.current_ai_labeled
+    }
+
     #[cfg(all(unix, not(target_os = "macos")))]
     pub fn http_agent(&self) -> ureq::Agent {
         self.yt.agent.clone()
@@ -1022,6 +1041,8 @@ impl App {
 
     fn sync(&mut self, playback: &mut Playback) {
         self.saved.volume = playback.player.volume();
+        self.current_ai_labeled = playback.current_ai_labeled();
+        self.ai_disclosures = playback.ai_disclosures();
         for item in playback.take_started() {
             self.saved.recent.retain(|recent| recent.video_id != item.video_id);
             self.saved.recent.insert(0, item);
@@ -1370,6 +1391,7 @@ impl App {
                     });
                 }
             }
+            Action::CheckAi(video_ids) => playback.resolve_ai(video_ids),
             Action::Reload => {
                 let route = self.route().clone();
                 if route == Route::Library {
@@ -1402,6 +1424,31 @@ impl App {
             Action::HideOnClose(enabled) => {
                 self.saved.hide_on_close = enabled;
                 self.restart_tray();
+            }
+            Action::SkipAi(enabled) => {
+                self.saved.skip_ai = enabled;
+                playback.configure_ai_skip(enabled, self.saved.skip_ai_excluded_artists.clone());
+            }
+            Action::AiArtistTyped(artist) => self.ai_artist_draft = artist,
+            Action::AddAiArtist(artist) => {
+                let artist = artist.trim();
+                if !artist.is_empty()
+                    && self
+                        .saved
+                        .skip_ai_excluded_artists
+                        .iter()
+                        .all(|known| !known.eq_ignore_ascii_case(artist))
+                {
+                    self.saved.skip_ai_excluded_artists.push(artist.to_owned());
+                    playback.configure_ai_skip(self.saved.skip_ai, self.saved.skip_ai_excluded_artists.clone());
+                }
+                self.ai_artist_draft.clear();
+            }
+            Action::RemoveAiArtist(artist) => {
+                self.saved
+                    .skip_ai_excluded_artists
+                    .retain(|known| !known.eq_ignore_ascii_case(&artist));
+                playback.configure_ai_skip(self.saved.skip_ai, self.saved.skip_ai_excluded_artists.clone());
             }
             Action::UiScale(scale) => {
                 self.saved.ui_scale = crate::scale::sanitized(scale);
@@ -2136,10 +2183,14 @@ mod tests {
         let saved = Saved {
             queue_open: false,
             queue_width: 400.0,
+            skip_ai: true,
+            skip_ai_excluded_artists: vec!["Artist".to_owned()],
             ..Saved::default()
         };
         let back: Saved = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
         assert!(!back.queue_open);
+        assert!(back.skip_ai);
+        assert_eq!(back.skip_ai_excluded_artists, ["Artist"]);
         assert_eq!(back.queue_width, 400.0);
         assert_eq!(usable_queue_width(f32::NAN), QUEUE_WIDTH_DEFAULT);
         assert_eq!(usable_queue_width(10.0), QUEUE_WIDTH_MIN);

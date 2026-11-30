@@ -909,7 +909,17 @@ fn overlay_card(view: &OverlayView, art: &Art, ui: &mut Ui, out: &mut Vec<Action
         let slot = Rect::from_min_size(pos2(inner.left(), top), vec2(inner.width(), OVERLAY_ROW));
         let response = ui.interact(slot, Id::new(("overlay-row", entry.index)), Sense::click());
         let hover = hover_of(ui, &response);
-        let (below, width) = queue_row(ui, art, &entry.cover, &entry.title, slot.shrink2(vec2(0.0, 4.0)), hover, TEXT);
+        let (below, width) = queue_row(
+            ui,
+            art,
+            &entry.cover,
+            &entry.title,
+            slot.shrink2(vec2(0.0, 4.0)),
+            hover,
+            TEXT,
+            false,
+            Id::new(("overlay-queue-ai", at)),
+        );
         label(ui, below, Align2::LEFT_CENTER, &entry.subtitle, sans(12.5), MUTED, width);
         describe(&response, &entry.title);
         if response.clicked() {
@@ -1277,6 +1287,31 @@ fn song_actions(ui: &mut Ui, cx: &mut Cx, item: &Item) {
         cx.out.push(action);
         ui.close();
     }
+}
+
+fn ai_badge(ui: &Ui, left: Pos2, id: Id) -> Rect {
+    let rect = Rect::from_min_size(left, vec2(40.0, 20.0));
+    let response = ui.interact(rect, id, Sense::hover());
+    let hover = hover_of(ui, &response);
+    ui.painter().rect_filled(rect, 10.0, ACCENT.gamma_multiply(0.12 + 0.06 * hover));
+    ui.painter().text(
+        pos2(rect.left() + 11.0, rect.center().y),
+        Align2::CENTER_CENTER,
+        icon::FLASK,
+        glyph(11.0),
+        ACCENT,
+    );
+    label(
+        ui,
+        pos2(rect.left() + 22.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        "AI",
+        medium(10.5),
+        ACCENT,
+        16.0,
+    );
+    response.on_hover_text("YouTube says this content's sounds or visuals were made or altered with AI.");
+    rect
 }
 
 fn song_menu(response: &Response, cx: &mut Cx, item: &Item) {
@@ -2286,6 +2321,102 @@ fn discord_section(ui: &mut Ui, app: &App, out: &mut Vec<Action>) {
             out.push(Action::DiscordName(name));
         }
     });
+}
+
+fn ai_skip_section(ui: &mut Ui, app: &App, out: &mut Vec<Action>) {
+    let exclusions = if app.saved.skip_ai {
+        app.saved.skip_ai_excluded_artists.len() + 1
+    } else {
+        0
+    };
+    let height = 2.0 * CARD_PAD + SETTING_ROW * (1 + exclusions) as f32;
+    let card = section(ui, "AI-labelled tracks", height, |ui| {
+        let size = vec2(ui.available_width(), SETTING_ROW);
+        if switch_row(ui, size, icon::FLASK, "Skip tracks marked Made with AI", app.saved.skip_ai) {
+            out.push(Action::SkipAi(!app.saved.skip_ai));
+        }
+        if !app.saved.skip_ai {
+            return;
+        }
+        let (row, _) = ui.allocate_exact_size(size, Sense::hover());
+        ui.painter().text(
+            pos2(row.left() + 22.0, row.center().y),
+            Align2::CENTER_CENTER,
+            icon::MICROPHONE_STAGE,
+            glyph(17.0),
+            MUTED,
+        );
+        let field = Rect::from_min_max(
+            pos2(row.left() + 46.0, row.top() + 5.0),
+            pos2(row.right() - 42.0, row.bottom() - 5.0),
+        );
+        ui.painter().rect_filled(field, 7.0, veil(0.07));
+        let mut artist = app.ai_artist_draft.clone();
+        let edit = egui::TextEdit::singleline(&mut artist)
+            .id(Id::new("ai-excluded-artist"))
+            .frame(false)
+            .margin(Margin::ZERO)
+            .font(medium(13.5))
+            .text_color(TEXT)
+            .vertical_align(Align::Center)
+            .hint_text(RichText::new("Artist allowed despite AI label").color(FAINT));
+        let typed = ui.put(field.shrink2(vec2(10.0, 0.0)), edit);
+        typed.widget_info(|| WidgetInfo::labeled(WidgetType::TextEdit, true, "Artist allowed despite AI label"));
+        if typed.changed() {
+            out.push(Action::AiArtistTyped(artist.clone()));
+        }
+        let add = Rect::from_center_size(pos2(row.right() - 22.0, row.center().y), vec2(28.0, 28.0));
+        if !artist.trim().is_empty()
+            && icon_button(
+                ui,
+                add,
+                Id::new("ai-excluded-artist-add"),
+                icon::PLUS,
+                glyph(15.0),
+                ACCENT,
+                "Add excluded artist",
+            )
+            .clicked()
+        {
+            out.push(Action::AddAiArtist(artist));
+        }
+        for (index, artist) in app.saved.skip_ai_excluded_artists.iter().enumerate() {
+            let (row, _) = ui.allocate_exact_size(size, Sense::hover());
+            ui.painter().text(
+                pos2(row.left() + 22.0, row.center().y),
+                Align2::CENTER_CENTER,
+                icon::CHECK,
+                glyph(15.0),
+                ACCENT,
+            );
+            label(
+                ui,
+                pos2(row.left() + 46.0, row.center().y),
+                Align2::LEFT_CENTER,
+                artist,
+                medium(13.5),
+                TEXT,
+                row.width() - 92.0,
+            );
+            let remove = Rect::from_center_size(pos2(row.right() - 22.0, row.center().y), vec2(28.0, 28.0));
+            if icon_button(
+                ui,
+                remove,
+                Id::new(("ai-excluded-artist-remove", index)),
+                icon::X,
+                glyph(14.0),
+                MUTED,
+                &format!("Remove {artist}"),
+            )
+            .clicked()
+            {
+                out.push(Action::RemoveAiArtist(artist.clone()));
+            }
+        }
+    });
+    let text = "Uses YouTube's “Made with AI” disclosure, which may refer to sounds or visuals.";
+    let at = pos2(card.left() + 4.0, card.bottom() + SECTION_GAP / 2.0);
+    label(ui, at, Align2::LEFT_CENTER, text, sans(12.0), FAINT, card.width());
 }
 
 fn translation_section(ui: &mut Ui, app: &App, out: &mut Vec<Action>) {
@@ -3779,6 +3910,7 @@ fn settings(ui: &mut Ui, app: &App, out: &mut Vec<Action>) {
     let (title, _) = ui.allocate_exact_size(vec2(full, 76.0), Sense::hover());
     let at = pos2(title.left() + (full - width) / 2.0, title.bottom() - 12.0);
     label(ui, at, Align2::LEFT_BOTTOM, "Settings", display(40.0), TEXT, width);
+    ai_skip_section(ui, app, out);
     discord_section(ui, app, out);
     translation_section(ui, app, out);
     hotkey_section(ui, app, out);
@@ -5571,21 +5703,25 @@ fn lyrics_view(app: &App, ui: &mut Ui, out: &mut Vec<Action>) {
     }
 }
 
-fn queue_row(ui: &Ui, art: &Art, cover: &str, title: &str, slot: Rect, hover: f32, ink: Color32) -> (Pos2, f32) {
+fn queue_row(ui: &Ui, art: &Art, cover: &str, title: &str, slot: Rect, hover: f32, ink: Color32, ai_labeled: bool, id: Id) -> (Pos2, f32) {
     ui.painter()
         .rect_filled(slot.expand2(vec2(8.0, 0.0)), ROW_RADIUS, veil(0.06 * hover));
     let frame = Rect::from_min_size(pos2(slot.left(), slot.center().y - 20.0), Vec2::splat(40.0));
     artwork(ui, art, cover, frame, 5.0);
     let (left, width) = (frame.right() + 12.0, slot.right() - frame.right() - 44.0);
-    label(
+    let title_width = if ai_labeled { (width - 46.0).max(30.0) } else { width };
+    let title_rect = label(
         ui,
         pos2(left, slot.center().y - 9.0),
         Align2::LEFT_CENTER,
         title,
         medium(13.5),
         ink,
-        width,
+        title_width,
     );
+    if ai_labeled {
+        ai_badge(ui, pos2(title_rect.right() + 6.0, slot.center().y - 19.0), id);
+    }
     (pos2(left, slot.center().y + 9.0), width)
 }
 
@@ -5631,6 +5767,7 @@ fn queue_rows(app: &App, ui: &mut Ui, heading: bool, out: &mut Vec<Action>) -> b
         (from, (upcoming + over).min(rows.len() - 1), lifted)
     });
     let glide = if moving.is_some() { 0.12 } else { 0.0 };
+    let mut check_ai = Vec::new();
     for (index, (slot, response)) in rows.iter().enumerate() {
         let item = &queue[index];
         let aside = match moving {
@@ -5643,6 +5780,9 @@ fn queue_rows(app: &App, ui: &mut Ui, heading: bool, out: &mut Vec<Action>) -> b
         if moving.is_some_and(|(from, ..)| from == index) || !ui.is_rect_visible(slot) {
             continue;
         }
+        if !app.ai_disclosures.contains_key(&item.video_id) {
+            check_ai.push(item.video_id.clone());
+        }
         let hover = hover_of(ui, response);
         let is_current = current == Some(index);
         let mut row = ui.new_child(UiBuilder::new().id_salt(index).max_rect(slot));
@@ -5654,7 +5794,17 @@ fn queue_rows(app: &App, ui: &mut Ui, heading: bool, out: &mut Vec<Action>) -> b
                 .rect_filled(slot.expand2(vec2(8.0, 0.0)), ROW_RADIUS, ACCENT.gamma_multiply(0.14 + 0.08 * hover));
         }
         let ink = if is_current { ACCENT } else { TEXT };
-        let (below, width) = queue_row(&row, &app.art, app.saved.covers.of(item), &item.title, slot, hover, ink);
+        let (below, width) = queue_row(
+            &row,
+            &app.art,
+            app.saved.covers.of(item),
+            &item.title,
+            slot,
+            hover,
+            ink,
+            app.ai_disclosures.get(&item.video_id).copied() == Some(true),
+            response.id.with("ai-label"),
+        );
         byline(&row, out, item, response.id.with("artist"), below, sans(12.5), width);
         describe(response, &item.title);
         if hover > 0.0 && !is_current {
@@ -5679,6 +5829,10 @@ fn queue_rows(app: &App, ui: &mut Ui, heading: bool, out: &mut Vec<Action>) -> b
         }
     }
 
+    if !check_ai.is_empty() {
+        out.push(Action::CheckAi(check_ai));
+    }
+
     let Some((from, to, lifted)) = moving else { return true };
     let (slot, response) = &rows[from];
     if response.drag_stopped() {
@@ -5700,7 +5854,17 @@ fn queue_rows(app: &App, ui: &mut Ui, heading: bool, out: &mut Vec<Action>) -> b
     ghost.painter().add(shadow.as_shape(plate, ROW_RADIUS));
     ghost.painter().rect_filled(plate, ROW_RADIUS, FLOATING);
     let item = &queue[from];
-    let (below, width) = queue_row(&ghost, &app.art, app.saved.covers.of(item), &item.title, lifted, 0.0, TEXT);
+    let (below, width) = queue_row(
+        &ghost,
+        &app.art,
+        app.saved.covers.of(item),
+        &item.title,
+        lifted,
+        0.0,
+        TEXT,
+        app.ai_disclosures.get(&item.video_id).copied() == Some(true),
+        Id::new(("queue-ghost-ai-label", from)),
+    );
     label(&ghost, below, Align2::LEFT_CENTER, &item.subtitle, sans(12.5), MUTED, width);
     true
 }
@@ -5708,6 +5872,7 @@ fn queue_rows(app: &App, ui: &mut Ui, heading: bool, out: &mut Vec<Action>) -> b
 fn now_playing(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Color32 {
     let area = ui.max_rect();
     let Some(item) = app.now_playing() else { return PANEL };
+    let ai_labeled = app.now_playing_ai_labeled();
     let shown = entrance(ui, Id::new("now-playing"));
     ui.set_opacity(shown);
     let cover = app.saved.covers.of(item);
@@ -5752,7 +5917,8 @@ fn now_playing(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Color32 {
     };
     let title = centered(&item.title, display(size), TEXT, 2);
     let artist = centered(&item.subtitle, sans(16.0), MUTED, 1);
-    let block = side + 30.0 + title.size().y + 8.0 + artist.size().y;
+    let detail_gap = if ai_labeled { 38.0 } else { 8.0 };
+    let block = side + 30.0 + title.size().y + detail_gap + artist.size().y;
     let top = (stage.center().y - block / 2.0).max(stage.top() + 56.0);
     let art = Rect::from_min_size(pos2(stage.center().x - side / 2.0, top), Vec2::splat(side));
     let shadow = Shadow {
@@ -5764,8 +5930,12 @@ fn now_playing(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Color32 {
     ui.painter().add(shadow.as_shape(art, 18.0));
     artwork(ui, &app.art, cover, art, 18.0);
     let below = art.bottom() + 30.0;
-    let lower = below + title.size().y + 8.0;
+    let title_bottom = below + title.size().y;
+    let lower = title_bottom + detail_gap;
     ui.painter().galley(pos2(stage.center().x, below), title, TEXT);
+    if ai_labeled {
+        ai_badge(ui, pos2(stage.center().x - 20.0, title_bottom + 8.0), Id::new("stage-ai-label"));
+    }
     let origin = pos2(stage.center().x, lower);
     ui.painter().galley(origin, artist.clone(), MUTED);
     artist_links(ui, out, item, Id::new("stage-artist"), origin, &artist, &item.subtitle);
@@ -5851,10 +6021,12 @@ fn player_bar(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Scrub {
 
     match item {
         Some(item) => {
+            let ai_labeled = app.now_playing_ai_labeled();
             let art = Rect::from_min_size(pos2(bar.left() + 18.0, mid - BAR_ART / 2.0), Vec2::splat(BAR_ART));
             artwork(ui, &app.art, app.saved.covers.of(item), art, 6.0);
             let left = art.right() + 14.0;
             let width = (bar.center().x - 170.0 - left - 78.0).max(60.0);
+            let title_width = if ai_labeled { (width - 46.0).max(50.0) } else { width };
             let title = label(
                 ui,
                 pos2(left, mid - 10.0),
@@ -5862,10 +6034,15 @@ fn player_bar(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Scrub {
                 &item.title,
                 medium(14.0),
                 TEXT,
-                width,
+                title_width,
             );
+            let ai_right = if ai_labeled {
+                ai_badge(ui, pos2(title.right() + 6.0, mid - 20.0), Id::new("bar-ai-label")).right()
+            } else {
+                title.right()
+            };
             let reach = left + fit(ui, &item.subtitle, sans(12.5), MUTED, width, 1).size().x;
-            let zone = Rect::from_min_max(art.min, pos2(title.right().max(reach), art.bottom()));
+            let zone = Rect::from_min_max(art.min, pos2(ai_right.max(reach), art.bottom()));
             let open = ui.interact(zone, Id::new("bar-now-playing"), Sense::click());
             let lift = hover_of(ui, &open);
             let symbol = if app.expanded { icon::CARET_DOWN } else { icon::CARET_UP };
@@ -5879,7 +6056,7 @@ fn player_bar(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Scrub {
             let below = pos2(left, mid + 10.0);
             let artist = byline(ui, out, item, Id::new("bar-artist"), below, sans(12.5), width);
             let liked = app.saved.liked.iter().any(|liked| liked.video_id == item.video_id);
-            let slot = Rect::from_center_size(pos2(title.right().max(artist.right()) + 26.0, mid), Vec2::splat(34.0));
+            let slot = Rect::from_center_size(pos2(ai_right.max(artist.right()) + 26.0, mid), Vec2::splat(34.0));
             let (font, color, hint) = if liked {
                 (solid(17.0), ACCENT, "Remove from Liked songs")
             } else {

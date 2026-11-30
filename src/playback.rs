@@ -1,7 +1,7 @@
 use crate::app::{Action, Repeat, Saved};
 use crate::player::Player;
 use crate::ytm::{Client, Item};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -9,11 +9,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const RESTART_AFTER_MS: u64 = 3000;
 const PLAYED_KEPT: usize = 50;
 const RADIO_MARGIN: usize = 2;
+const AI_LOOKAHEAD: usize = 4;
 
 pub enum Signal {
     Changed,
     Pressed(Box<Action>),
     Radio(String, Vec<Item>),
+    Ai(String, Result<bool, String>),
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -70,13 +72,20 @@ pub struct Playback {
     started: Vec<Item>,
     problem: Option<String>,
     unavailable: HashSet<String>,
+    skip_ai: bool,
+    excluded_ai_artists: Vec<String>,
+    ai_disclosures: HashMap<String, bool>,
+    checking_ai: HashSet<String>,
+    manual_ai_exemptions: HashSet<String>,
     backwards: bool,
     version: u64,
     yt: Arc<Client>,
     signals: Sender<Signal>,
 }
 
-pub fn run(playback: Playback, signals: Receiver<Signal>) -> Arc<Mutex<Playback>> {
+pub fn run(mut playback: Playback, signals: Receiver<Signal>) -> Arc<Mutex<Playback>> {
+    playback.resolve_current();
+    playback.resolve_upcoming();
     let shared = Arc::new(Mutex::new(playback));
     let worker = shared.clone();
     std::thread::spawn(move || {
@@ -86,6 +95,7 @@ pub fn run(playback: Playback, signals: Receiver<Signal>) -> Arc<Mutex<Playback>
                 Signal::Changed => {}
                 Signal::Pressed(action) => playback.press(*action),
                 Signal::Radio(seed, items) => playback.add_radio(&seed, items),
+                Signal::Ai(video_id, result) => playback.set_ai_disclosure(&video_id, result),
             }
             playback.follow_player();
             drop(playback);
@@ -110,6 +120,11 @@ impl Playback {
             started: Vec::new(),
             problem: None,
             unavailable: HashSet::new(),
+            skip_ai: saved.skip_ai,
+            excluded_ai_artists: saved.skip_ai_excluded_artists.clone(),
+            ai_disclosures: HashMap::new(),
+            checking_ai: HashSet::new(),
+            manual_ai_exemptions: HashSet::new(),
             backwards: false,
             version: 0,
             yt,
@@ -166,6 +181,31 @@ impl Playback {
         self.problem.take()
     }
 
+    pub fn current_ai_labeled(&self) -> bool {
+        self.current
+            .and_then(|at| self.queue.get(at))
+            .and_then(|item| self.ai_disclosures.get(&item.video_id))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    pub fn ai_disclosures(&self) -> HashMap<String, bool> {
+        self.ai_disclosures.clone()
+    }
+
+    pub fn resolve_ai(&mut self, video_ids: Vec<String>) {
+        for video_id in video_ids {
+            if self.ai_disclosures.contains_key(&video_id) || !self.checking_ai.insert(video_id.clone()) {
+                continue;
+            }
+            let (yt, signals, id) = (self.yt.clone(), self.signals.clone(), video_id);
+            std::thread::spawn(move || {
+                let result = yt.ai_disclosure(&id);
+                let _ = signals.send(Signal::Ai(id, result));
+            });
+        }
+    }
+
     fn changed(&mut self) {
         self.version += 1;
     }
@@ -182,13 +222,13 @@ impl Playback {
                     let video_id = self.queue[current].video_id.clone();
                     self.started.retain(|item| item.video_id != video_id);
                     self.unavailable.insert(video_id);
-                    next_available(&self.queue, current, self.repeat, &self.unavailable, backwards)
+                    self.next_available(current, self.repeat, backwards)
                 })
             } else {
                 None
             };
             if let Some(next) = next {
-                self.play_index(next);
+                self.load_index(next);
                 self.backwards = backwards;
             } else {
                 self.player.set_paused(true);
@@ -227,6 +267,7 @@ impl Playback {
 
     pub fn play(&mut self, items: Vec<Item>, index: usize) -> Option<Replaced> {
         self.unavailable.clear();
+        self.manual_ai_exemptions.clear();
         let chosen = items.get(index).map(|item| item.video_id.clone()).unwrap_or_default();
         let songs: Vec<Item> = items.into_iter().filter(Item::is_song).collect();
         let before = std::mem::replace(&mut self.queue, songs);
@@ -253,6 +294,10 @@ impl Playback {
     }
 
     pub fn play_index(&mut self, index: usize) {
+        self.load_index(index);
+    }
+
+    fn load_index(&mut self, index: usize) {
         if index >= self.queue.len() {
             return;
         }
@@ -265,6 +310,7 @@ impl Playback {
         self.queue.drain(..played);
         let index = index - played;
         let item = self.queue[index].clone();
+        self.manual_ai_exemptions.remove(&item.video_id);
         self.resume_at = None;
         self.backwards = false;
         self.current = Some(index);
@@ -283,6 +329,9 @@ impl Playback {
             });
         }
         self.started.push(item);
+        self.resolve_current();
+        self.resolve_upcoming();
+        self.preload_next();
     }
 
     fn add_radio(&mut self, seed: &str, items: Vec<Item>) {
@@ -299,18 +348,17 @@ impl Playback {
                 self.queue.push(item);
             }
         }
-        if let (false, Some(next)) = (had_next, self.queue.get(upcoming)) {
-            self.player.preload(&next.video_id);
+        self.resolve_upcoming();
+        if !had_next {
+            self.preload_next();
         }
         self.changed();
     }
 
     fn next(&mut self, automatic: bool) {
         let Some(current) = self.current else { return };
-        if current + 1 < self.queue.len() {
-            self.play_index(current + 1);
-        } else if self.repeat == Repeat::All {
-            self.play_index(0);
+        if let Some(next) = self.next_available(current, self.repeat, false) {
+            self.load_index(next);
         } else if automatic {
             self.player.seek(0);
             self.player.set_paused(true);
@@ -355,10 +403,13 @@ impl Playback {
                 .map_or(self.unshuffled.len(), |position| position + 1);
             self.unshuffled.insert(after, item.clone());
         }
+        self.manual_ai_exemptions.insert(item.video_id.clone());
         self.queue.insert(at, item);
         self.changed();
         if self.current.is_none() {
             self.play_index(0);
+        } else {
+            self.resolve_upcoming();
         }
     }
 
@@ -367,10 +418,13 @@ impl Playback {
         if !self.unshuffled.is_empty() {
             self.unshuffled.push(item.clone());
         }
+        self.manual_ai_exemptions.insert(item.video_id.clone());
         self.queue.push(item);
         self.changed();
         if self.current.is_none() {
             self.play_index(0);
+        } else {
+            self.resolve_upcoming();
         }
     }
 
@@ -383,6 +437,11 @@ impl Playback {
             if let Some(current) = self.current.as_mut().filter(|current| index < **current) {
                 *current -= 1;
             }
+            if !self.queue.iter().any(|item| item.video_id == removed.video_id) {
+                self.manual_ai_exemptions.remove(&removed.video_id);
+            }
+            self.resolve_upcoming();
+            self.preload_next();
             self.changed();
         }
     }
@@ -397,10 +456,12 @@ impl Playback {
             let upcoming = self.current.map_or(0, |current| current + 1).min(self.queue.len());
             shuffle(&mut self.queue[upcoming..]);
         }
+        self.resolve_upcoming();
         self.changed();
     }
 
     pub fn restore(&mut self, (queue, current, position, unshuffled): Replaced) {
+        self.manual_ai_exemptions.clear();
         self.queue = queue;
         self.unshuffled = match (self.shuffle, unshuffled.is_empty()) {
             (false, _) => Vec::new(),
@@ -424,6 +485,7 @@ impl Playback {
         } else {
             self.restore_order();
         }
+        self.resolve_upcoming();
         self.preload_next();
         self.changed();
     }
@@ -443,9 +505,98 @@ impl Playback {
     }
 
     fn preload_next(&self) {
-        if let Some(next) = self.current.and_then(|current| self.queue.get(current + 1)) {
+        if let Some(next) = self
+            .current
+            .and_then(|current| self.next_available(current, self.repeat, false))
+            .and_then(|next| self.queue.get(next))
+        {
             self.player.preload(&next.video_id);
         }
+    }
+
+    pub fn configure_ai_skip(&mut self, enabled: bool, excluded_artists: Vec<String>) {
+        self.skip_ai = enabled;
+        self.excluded_ai_artists = excluded_artists;
+        if enabled {
+            self.resolve_upcoming();
+        }
+        self.preload_next();
+    }
+
+    fn set_ai_disclosure(&mut self, video_id: &str, result: Result<bool, String>) {
+        self.checking_ai.remove(video_id);
+        match result {
+            Ok(disclosed) => {
+                self.ai_disclosures.insert(video_id.to_owned(), disclosed);
+                self.preload_next();
+                self.resolve_upcoming();
+            }
+            Err(error) => eprintln!("Could not check YouTube's AI disclosure for {video_id}: {error}"),
+        }
+    }
+
+    fn next_available(&self, current: usize, repeat: Repeat, backwards: bool) -> Option<usize> {
+        let len = self.queue.len();
+        if len == 0 {
+            return None;
+        }
+        let steps = match (repeat, backwards) {
+            (Repeat::All, _) => len,
+            (_, true) => current,
+            (_, false) => len.saturating_sub(current + 1),
+        };
+        (1..=steps)
+            .map(|step| {
+                if backwards {
+                    (current + len - step % len) % len
+                } else {
+                    (current + step) % len
+                }
+            })
+            .find(|index| !self.unavailable.contains(&self.queue[*index].video_id) && !self.should_skip(&self.queue[*index]))
+    }
+
+    fn should_skip(&self, item: &Item) -> bool {
+        self.skip_ai
+            && self.ai_disclosures.get(&item.video_id).copied() == Some(true)
+            && !self.manual_ai_exemptions.contains(&item.video_id)
+            && !artist_is_excluded(item, &self.excluded_ai_artists)
+    }
+
+    fn resolve_upcoming(&mut self) {
+        if !self.skip_ai {
+            return;
+        }
+        let from = self.current.map_or(0, |current| current + 1);
+        let pending: Vec<String> = self.queue[from..]
+            .iter()
+            .filter(|item| !artist_is_excluded(item, &self.excluded_ai_artists))
+            .map(|item| item.video_id.clone())
+            .filter(|video_id| !self.ai_disclosures.contains_key(video_id) && self.checking_ai.insert(video_id.clone()))
+            .take(AI_LOOKAHEAD)
+            .collect();
+        for video_id in pending {
+            let (yt, signals) = (self.yt.clone(), self.signals.clone());
+            let id = video_id.clone();
+            std::thread::spawn(move || {
+                let result = yt.ai_disclosure(&id);
+                let _ = signals.send(Signal::Ai(id, result));
+            });
+        }
+    }
+
+    fn resolve_current(&mut self) {
+        let Some(video_id) = self.current.and_then(|at| self.queue.get(at)).map(|item| item.video_id.clone()) else {
+            return;
+        };
+        if self.ai_disclosures.contains_key(&video_id) || !self.checking_ai.insert(video_id.clone()) {
+            return;
+        }
+        let (yt, signals, id) = (self.yt.clone(), self.signals.clone(), video_id);
+        std::thread::spawn(move || {
+            let result = yt.ai_disclosure(&id);
+            let _ = signals.send(Signal::Ai(id, result));
+        });
     }
 
     pub fn cycle_repeat(&mut self) {
@@ -454,6 +605,7 @@ impl Playback {
             Repeat::All => Repeat::One,
             Repeat::One => Repeat::Off,
         };
+        self.preload_next();
         self.changed();
     }
 
@@ -462,11 +614,29 @@ impl Playback {
         if reorder(&mut self.queue, upcoming, from, gap) {
             self.curated = true;
             if from == upcoming || gap == upcoming {
-                self.player.preload(&self.queue[upcoming].video_id);
+                self.preload_next();
             }
+            self.resolve_upcoming();
             self.changed();
         }
     }
+}
+
+fn artist_is_excluded(item: &Item, excluded: &[String]) -> bool {
+    if excluded.is_empty() {
+        return false;
+    }
+    let named = item
+        .artists
+        .iter()
+        .map(|(name, _)| name.trim())
+        .chain(std::iter::once(item.credit().trim()))
+        .filter(|name| !name.is_empty());
+    named.into_iter().any(|name| {
+        excluded
+            .iter()
+            .any(|artist| !artist.trim().is_empty() && name.eq_ignore_ascii_case(artist.trim()))
+    })
 }
 
 fn next_available(queue: &[Item], current: usize, repeat: Repeat, unavailable: &HashSet<String>, backwards: bool) -> Option<usize> {
@@ -607,6 +777,57 @@ mod tests {
         playback.follow_player();
         assert_eq!(playing(&playback), "b");
         assert_eq!(order(&playback.take_started()), "b");
+    }
+
+    #[test]
+    fn automatic_advance_skips_known_ai_but_direct_play_does_not() {
+        let (mut playback, _inbox) = silent_playback(&Saved::default());
+        playback.play(songs("abcd"), 0);
+        playback.skip_ai = true;
+        playback.ai_disclosures.insert("b".to_owned(), true);
+        playback.ai_disclosures.insert("c".to_owned(), false);
+        playback.next(false);
+        assert_eq!(playing(&playback), "c");
+
+        playback.ai_disclosures.insert("b".to_owned(), true);
+        playback.play_index(1);
+        assert_eq!(playing(&playback), "b");
+    }
+
+    #[test]
+    fn excluded_artists_are_not_skipped() {
+        let (mut playback, _inbox) = silent_playback(&Saved::default());
+        let mut ai_artist = song("b");
+        ai_artist.artists.push(("Allowed Artist".to_owned(), "UC1".to_owned()));
+        playback.play(vec![song("a"), ai_artist, song("c")], 0);
+        playback.skip_ai = true;
+        playback.excluded_ai_artists = vec!["allowed artist".to_owned()];
+        playback.ai_disclosures.insert("b".to_owned(), true);
+        playback.next(false);
+        assert_eq!(playing(&playback), "b");
+    }
+
+    #[test]
+    fn play_next_is_an_explicit_one_time_ai_override() {
+        let (mut playback, _inbox) = silent_playback(&Saved::default());
+        playback.play(songs("ac"), 0);
+        playback.skip_ai = true;
+        playback.ai_disclosures.insert("b".to_owned(), true);
+        playback.play_next(song("b"));
+        playback.next(false);
+        assert_eq!(playing(&playback), "b");
+
+        playback.next(false);
+        assert_eq!(playing(&playback), "c");
+    }
+
+    #[test]
+    fn unknown_ai_status_remains_playable() {
+        let (mut playback, _inbox) = silent_playback(&Saved::default());
+        playback.play(songs("ab"), 0);
+        playback.skip_ai = true;
+        playback.next(false);
+        assert_eq!(playing(&playback), "b");
     }
 
     fn silent_playback(saved: &Saved) -> (Playback, mpsc::Receiver<Signal>) {
